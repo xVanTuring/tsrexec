@@ -1,0 +1,99 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl 静态构建：与 libc 无关，作为首选分发产物
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            # 用原生 ARM runner，避免 aws-lc-sys 的 ARM 汇编交叉编译坑
+            runner: ubuntu-24.04-arm
+          # glibc 动态构建，供偏好系统 libc 的场景
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make cmake perl pkg-config libssl-dev
+          case "${{ matrix.target }}" in
+            *-musl) sudo apt-get install -y musl-tools musl-dev ;;
+          esac
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 构建
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 测试
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/tsrexec"
+          test -x "$bin"
+          file "$bin"
+          name="tsrexec-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "$bin" "dist/${name}/tsrexec"
+          printf '%s\n' "$GITHUB_REF_NAME" > "dist/${name}/VERSION"
+          tar -C "dist/${name}" -czf "dist/${name}.tar.gz" tsrexec VERSION
+          rm -rf "dist/${name}"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      # 需要仓库里的 .github/release-notes.md
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: 生成校验和
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 创建 / 更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          sed "s|^## 一键安装|## 一键安装（${tag}）|" .github/release-notes.md > notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" assets/* --clobber
+          else
+            gh release create "$tag" assets/* --title "tsrexec ${tag}" --notes-file notes.md
+          fi
+
