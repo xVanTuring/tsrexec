@@ -12,7 +12,7 @@ use tailscale::{AuthState, Config, Device};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use tsrexec::auth::{AuthMode, load_authorized_keys};
-use tsrexec::server::{SharedConfig, SshHandler};
+use tsrexec::server::{SharedConfig, SshHandler, TcpForwardMode};
 
 /// 在 tailnet 上运行 SSH 兼容的远程命令/交互式 shell 服务。
 ///
@@ -62,6 +62,15 @@ struct Cli {
     #[arg(long, env = "TSREXEC_SHELL")]
     shell: Option<PathBuf>,
 
+    /// TCP 本地端口转发策略（ssh -L / ssh -D）：all = 全部允许；loopback = 仅允许本机回环；none = 禁用
+    #[arg(
+        long,
+        value_enum,
+        env = "TSREXEC_TCP_FORWARD",
+        default_value_t = TcpForwardMode::All
+    )]
+    tcp_forward: TcpForwardMode,
+
     /// 为节点申请的 tailnet tag（可重复，例如 tag:server）
     #[arg(long = "tag", value_name = "TAG")]
     tags: Vec<String>,
@@ -94,6 +103,7 @@ async fn run(cli: Cli) -> Result<()> {
         authorized_keys,
         allow_peers,
         shell,
+        tcp_forward,
         tags,
         ephemeral,
     } = cli;
@@ -171,6 +181,7 @@ async fn run(cli: Cli) -> Result<()> {
         auth,
         authorized_keys,
         allow_peers,
+        tcp_forward,
     });
 
     let listener = dev
@@ -178,7 +189,7 @@ async fn run(cli: Cli) -> Result<()> {
         .await
         .with_context(|| format!("监听 tailnet 地址失败: {listen_addr}"))?;
 
-    info!(%listen_addr, hostname = %hostname, shell = %shell.display(), "tailnet SSH 服务已启动");
+    info!(%listen_addr, hostname = %hostname, shell = %shell.display(), ?tcp_forward, "tailnet SSH 服务已启动");
     info!("客户端连接示例: ssh -p {port} {ipv4}");
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;

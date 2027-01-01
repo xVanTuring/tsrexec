@@ -1,26 +1,62 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use clap::ValueEnum;
 use russh::keys::PublicKey;
 use russh::server::{
     Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, Pty, Sig};
+use russh::{Channel, ChannelId, ChannelOpenFailure, Pty, Sig};
 use tailscale::Device;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::{AuthMode, key_fingerprint};
 use crate::peer::PeerInfo;
 use crate::session::{CommandSpec, PtyConfig, SessionCtl, map_signal, run_session};
+
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP 本地端口转发（direct-tcpip，含 `ssh -L` 与 `ssh -D`）策略。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum TcpForwardMode {
+    /// 允许转发到任意目标（与 OpenSSH 默认行为一致）
+    #[default]
+    All,
+    /// 仅允许转发到本机回环地址（localhost / 127.0.0.0/8 / ::1）
+    Loopback,
+    /// 禁用全部 TCP 端口转发
+    None,
+}
+
+impl TcpForwardMode {
+    pub fn allows_host(self, host: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Loopback => is_loopback_host(host),
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
 
 pub struct SharedConfig {
     pub shell: PathBuf,
     pub auth: AuthMode,
     pub authorized_keys: HashSet<String>,
     pub allow_peers: Vec<String>,
+    pub tcp_forward: TcpForwardMode,
 }
 
 pub struct SshHandler {
@@ -267,6 +303,98 @@ impl Handler for SshHandler {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mode = self.shared.tcp_forward;
+        if !mode.allows_host(host_to_connect) {
+            warn!(
+                user = %self.user.as_deref().unwrap_or("?"),
+                peer = %self.peer_desc(),
+                target_host = %host_to_connect,
+                target_port = port_to_connect,
+                ?mode,
+                "拒绝 direct-tcpip 端口转发"
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+
+        let Some(port) = u16::try_from(port_to_connect).ok().filter(|&p| p > 0) else {
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+
+        let host = host_to_connect.to_owned();
+        let originator = format!("{originator_address}:{originator_port}");
+        let user = self.user.clone().unwrap_or_default();
+        let peer = self.peer_desc();
+        let channel_id = channel.id();
+
+        // 异步建连与转发，避免阻塞 SSH 会话主循环
+        tokio::spawn(async move {
+            let connect_res = connect_forward_target(&host, port, mode).await;
+            let mut tcp = match connect_res {
+                Ok(stream) => stream,
+                Err(e) => {
+                    warn!(
+                        user = %user,
+                        peer = %peer,
+                        target = %format!("{host}:{port}"),
+                        originator = %originator,
+                        error = %e,
+                        "direct-tcpip 目标连接失败"
+                    );
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+
+            info!(
+                user = %user,
+                peer = %peer,
+                channel = ?channel_id,
+                target = %format!("{host}:{port}"),
+                originator = %originator,
+                "direct-tcpip 端口转发已建立"
+            );
+
+            reply.accept().await;
+            let mut ch_stream = channel.into_stream();
+            match tokio::io::copy_bidirectional(&mut ch_stream, &mut tcp).await {
+                Ok((client_to_target, target_to_client)) => {
+                    debug!(
+                        channel = ?channel_id,
+                        target = %format!("{host}:{port}"),
+                        client_to_target,
+                        target_to_client,
+                        "direct-tcpip 端口转发结束"
+                    );
+                }
+                Err(e) => {
+                    debug!(
+                        channel = ?channel_id,
+                        target = %format!("{host}:{port}"),
+                        error = %e,
+                        "direct-tcpip 端口转发中断"
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -442,5 +570,54 @@ impl Handler for SshHandler {
         }
         session.channel_success(channel)?;
         Ok(())
+    }
+}
+
+async fn connect_forward_target(
+    host: &str,
+    port: u16,
+    mode: TcpForwardMode,
+) -> std::io::Result<TcpStream> {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    tokio::time::timeout(TCP_CONNECT_TIMEOUT, async move {
+        if mode == TcpForwardMode::Loopback {
+            let mut last_err = None;
+            for addr in lookup_host((trimmed, port)).await? {
+                if !addr.ip().is_loopback() {
+                    continue;
+                }
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "目标地址未解析到回环 IP",
+                )
+            }));
+        }
+        TcpStream::connect((trimmed, port)).await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "连接转发目标超时"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_forward_mode_checks_loopback_hosts() {
+        assert!(TcpForwardMode::All.allows_host("10.0.0.1"));
+        assert!(!TcpForwardMode::None.allows_host("127.0.0.1"));
+        assert!(TcpForwardMode::Loopback.allows_host("127.0.0.1"));
+        assert!(TcpForwardMode::Loopback.allows_host("127.0.1.5"));
+        assert!(TcpForwardMode::Loopback.allows_host("::1"));
+        assert!(TcpForwardMode::Loopback.allows_host("[::1]"));
+        assert!(TcpForwardMode::Loopback.allows_host("LOCALHOST"));
+        assert!(!TcpForwardMode::Loopback.allows_host("192.168.1.1"));
+        assert!(!TcpForwardMode::Loopback.allows_host("example.com"));
     }
 }

@@ -1,6 +1,6 @@
 # tsrexec
 
-在 **tailnet 上直接提供 SSH 兼容的远程命令执行与交互式 shell**，运行于**完全无特权**的环境（rootless 容器、无 root、无 TUN、无内核模块）。
+在 **tailnet 上直接提供 SSH 兼容的远程命令执行、交互式 shell 与 TCP 端口转发（`ssh -L` / `ssh -D`）**，运行于**完全无特权**的环境（rootless 容器、无 root、无 TUN、无内核模块）。
 
 与 `tailscale serve --ssh` 或 `tailscaled --tun=userspace-networking` + `sshd` 的方案不同，tsrexec 不依赖宿主机的 `tailscaled`，也不需要任何网络管理权限：它用 [tailscale-rs](https://crates.io/crates/tailscale) 的纯用户态网络栈自己加入 tailnet，再把这个栈上的 TCP 流直接交给 [russh](https://crates.io/crates/russh) SSH 服务端。
 
@@ -89,6 +89,8 @@ INFO 客户端连接示例: ssh -p 22 100.x.y.z
 ssh -p 22 100.x.y.z                 # 交互式 shell（自动请求 PTY）
 ssh -p 22 100.x.y.z 'uname -a'      # 远程命令，stdout/stderr/exit code 均透传
 ssh -t -p 22 100.x.y.z tmux new -A -s main   # 显式申请 PTY
+ssh -N -L 18080:127.0.0.1:8080 -p 22 100.x.y.z  # 本地端口转发（访问远端容器内 8080 服务）
+ssh -N -D 1080 -p 22 100.x.y.z      # 动态 SOCKS5 代理（基于 direct-tcpip）
 ```
 
 如果节点名已纳入 MagicDNS，也可以 `ssh tsrexec`。
@@ -106,6 +108,7 @@ ssh -t -p 22 100.x.y.z tmux new -A -s main   # 显式申请 PTY
 | `--authorized-keys` | `TSREXEC_AUTHORIZED_KEYS` | `$HOME/.ssh/authorized_keys` | `auth=key` 时的公钥来源 |
 | `--allow-peer` | `TSREXEC_ALLOW_PEERS` | 空（全部允许） | 可重复或逗号分隔 |
 | `--shell` | `TSREXEC_SHELL` | `$SHELL` → `/bin/bash` → `/bin/sh` | 交互式 shell 路径 |
+| `--tcp-forward` | `TSREXEC_TCP_FORWARD` | `all` | 本地 TCP 端口转发策略（`ssh -L` / `ssh -D`）：`all`（全部允许）、`loopback`（仅回环地址）、`none`（禁用） |
 | `--tag` | — | — | 为节点申请的 tailnet tag，可重复 |
 | `--ephemeral` | — | `false` | 注册为临时节点，离线一段时间后自动移除 |
 
@@ -192,12 +195,13 @@ TS_AUTH_KEY=tskey-xxx tsrexec \
 cargo test
 ```
 
-覆盖内容（3 项单元测试 + 7 项集成测试，全部通过）：
+覆盖内容（4 项单元测试 + 11 项集成测试，全部通过）：
 
 | 测试 | 验证点 |
 | :--- | :--- |
 | `wildcard_matching` / `peer_matches_patterns` | 通配符与 hostname/FQDN/IP/tag 匹配 |
 | `parses_plain_comment_and_option_lines` | authorized_keys 解析（注释、options 前缀、坏行忽略） |
+| `tcp_forward_mode_checks_loopback_hosts` | `--tcp-forward` 回环地址策略判定 |
 | `exec_runs_command_and_returns_streams_and_exit_code` | stdout / stderr（extended data）/ exit code |
 | `exec_receives_stdin_and_eof` | stdin 写入 + EOF，`cat` 回显 |
 | `pty_shell_supports_io_resize_and_exit_code` | PTY 读写、`stty size` 初值、`window_change` 后为 `40 120`、`exit 5` |
@@ -205,6 +209,10 @@ cargo test
 | `tailnet_auth_mode_accepts_none` | `none` 认证 + exec |
 | `allow_peers_rejects_unresolvable_local_peer` | 配置 `--allow-peer` 后无法解析身份的来源被拒 |
 | `openssh_client_can_exec_and_get_exit_code` | **系统 OpenSSH 客户端真实握手**并取回 exit code |
+| `direct_tcpip_forwards_traffic_bidirectionally` | `direct-tcpip` 双向流式转发（64 KiB 完整回显） |
+| `direct_tcpip_enforces_tcp_forward_policy` | `--tcp-forward none` 与 `loopback` 策略隔离 |
+| `direct_tcpip_rejects_unreachable_target_without_blocking_session` | 不可达端口拒绝且不阻塞同会话后续 exec |
+| `openssh_client_local_port_forward_works` | **系统 OpenSSH 客户端 `ssh -N -L` 端到端端口转发** |
 
 已在 rootless Podman 内验证：
 

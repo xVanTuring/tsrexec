@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, client};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tsrexec::auth::{AuthMode, key_fingerprint};
-use tsrexec::server::{SharedConfig, SshHandler};
+use tsrexec::server::{SharedConfig, SshHandler, TcpForwardMode};
 
 struct TestClient;
 
@@ -36,6 +37,15 @@ async fn start_server(
     authorized_keys: HashSet<String>,
     allow_peers: Vec<String>,
 ) -> SocketAddr {
+    start_server_with_forward(auth, authorized_keys, allow_peers, TcpForwardMode::All).await
+}
+
+async fn start_server_with_forward(
+    auth: AuthMode,
+    authorized_keys: HashSet<String>,
+    allow_peers: Vec<String>,
+    tcp_forward: TcpForwardMode,
+) -> SocketAddr {
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let methods = match auth {
         AuthMode::Key => russh::MethodSet::from(&[russh::MethodKind::PublicKey][..]),
@@ -55,6 +65,7 @@ async fn start_server(
         auth,
         authorized_keys,
         allow_peers,
+        tcp_forward,
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -377,4 +388,213 @@ async fn openssh_client_can_exec_and_get_exit_code() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.status.code(), Some(4));
+}
+
+async fn start_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.into_split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                let _ = writer.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tcpip_forwards_traffic_bidirectionally() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let echo_addr = start_echo_server().await;
+        let key = client_key();
+        let mut authorized = HashSet::new();
+        authorized.insert(key_fingerprint(key.public_key()));
+        let addr = start_server(AuthMode::Key, authorized, vec![]).await;
+
+        let handle = connect(addr, &key).await;
+        let channel = handle
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(echo_addr.port()), "127.0.0.1", 54321)
+            .await
+            .unwrap();
+
+        let mut stream = channel.into_stream();
+        let payload: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let write_payload = payload.clone();
+        let (mut reader, mut writer) = tokio::io::split(&mut stream);
+        let write_fut = async move {
+            writer.write_all(&write_payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let read_fut = async move {
+            let mut buf = Vec::with_capacity(65_536);
+            reader.read_to_end(&mut buf).await.unwrap();
+            buf
+        };
+        let (_, echoed) = tokio::join!(write_fut, read_fut);
+        assert_eq!(echoed, payload);
+    })
+    .await
+    .expect("direct-tcpip 双向转发超时");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tcpip_enforces_tcp_forward_policy() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let echo_addr = start_echo_server().await;
+        let key = client_key();
+        let mut authorized = HashSet::new();
+        authorized.insert(key_fingerprint(key.public_key()));
+
+        // TcpForwardMode::None 拒绝全部转发（含 loopback）
+        let none_addr = start_server_with_forward(
+            AuthMode::Key,
+            authorized.clone(),
+            vec![],
+            TcpForwardMode::None,
+        )
+        .await;
+        let none_handle = connect(none_addr, &key).await;
+        let res = none_handle
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(echo_addr.port()), "127.0.0.1", 11111)
+            .await;
+        assert!(res.is_err(), "tcp-forward=none 应当拒绝端口转发");
+
+        // TcpForwardMode::Loopback 允许 127.0.0.1，拒绝非回环目标
+        let lb_addr =
+            start_server_with_forward(AuthMode::Key, authorized, vec![], TcpForwardMode::Loopback)
+                .await;
+        let lb_handle = connect(lb_addr, &key).await;
+
+        let denied = lb_handle
+            .channel_open_direct_tcpip("192.0.2.1", 80, "127.0.0.1", 11112)
+            .await;
+        assert!(denied.is_err(), "tcp-forward=loopback 应当拒绝非回环地址");
+
+        let channel = lb_handle
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(echo_addr.port()), "127.0.0.1", 11113)
+            .await
+            .unwrap();
+        let mut stream = channel.into_stream();
+        stream.write_all(b"loopback-ok").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"loopback-ok");
+    })
+    .await
+    .expect("direct-tcpip 策略测试超时");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tcpip_rejects_unreachable_target_without_blocking_session() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // 分配一个临时端口后立即关闭，使其拒绝连接
+        let unused_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let key = client_key();
+        let mut authorized = HashSet::new();
+        authorized.insert(key_fingerprint(key.public_key()));
+        let addr = start_server(AuthMode::Key, authorized, vec![]).await;
+
+        let handle = connect(addr, &key).await;
+        let res = handle
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(unused_port), "127.0.0.1", 22222)
+            .await;
+        assert!(res.is_err(), "不可达目标应当拒绝 channel open");
+
+        // 同一条 SSH 连接上的后续 exec 会话必须仍可用
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "printf still-alive").await.unwrap();
+        let (mut stdout, mut stderr, mut status) = (Vec::new(), Vec::new(), None);
+        let code = wait_exit(&mut channel, &mut stdout, &mut stderr, &mut status).await;
+        assert_eq!(stdout, b"still-alive");
+        assert_eq!(code, 0);
+    })
+    .await
+    .expect("不可达端口转发测试超时");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openssh_client_local_port_forward_works() {
+    if tokio::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let echo_addr = start_echo_server().await;
+        let key = client_key();
+        let mut authorized = HashSet::new();
+        authorized.insert(key_fingerprint(key.public_key()));
+        let addr =
+            start_server_with_forward(AuthMode::Key, authorized, vec![], TcpForwardMode::Loopback)
+                .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("id_ed25519");
+        key.write_openssh_file(&key_path, russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+
+        let fwd_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let mut child = tokio::process::Command::new("ssh")
+            .arg("-N")
+            .arg("-F")
+            .arg("/dev/null")
+            .args(["-o", "StrictHostKeyChecking=no"])
+            .args(["-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "IdentitiesOnly=yes"])
+            .args(["-o", "BatchMode=yes"])
+            .args(["-o", "ExitOnForwardFailure=yes"])
+            .args(["-o", "LogLevel=ERROR"])
+            .arg("-i")
+            .arg(&key_path)
+            .arg("-p")
+            .arg(addr.port().to_string())
+            .arg("-L")
+            .arg(format!(
+                "127.0.0.1:{fwd_port}:127.0.0.1:{}",
+                echo_addr.port()
+            ))
+            .arg(format!("tester@{}", addr.ip()))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let mut tcp = loop {
+            match TcpStream::connect(("127.0.0.1", fwd_port)).await {
+                Ok(stream) => break stream,
+                Err(_) => {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        panic!("ssh -L 提前退出: {status}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+
+        tcp.write_all(b"hello-via-ssh-L\n").await.unwrap();
+        tcp.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        tcp.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"hello-via-ssh-L\n");
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    })
+    .await
+    .expect("OpenSSH ssh -L 端到端转发测试超时");
 }
