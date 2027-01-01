@@ -1,0 +1,33 @@
+[package]
+name = "tsrexec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "SSH-compatible remote shell server running over userspace Tailscale in unprivileged containers"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+nix = { version = "0.32", features = ["term", "signal"] }
+rand = "0.10"
+russh = "0.66"
+tailscale = "0.8.1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+    "signal",
+    "fs",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
