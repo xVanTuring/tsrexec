@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use russh::keys::{HashAlg, PublicKey};
@@ -52,6 +52,34 @@ pub fn load_authorized_keys(path: &Path) -> Result<HashSet<String>> {
         anyhow::bail!("authorized_keys 中没有可用的公钥: {}", path.display());
     }
     Ok(keys)
+}
+
+/// 公钥来源：固定集合（测试/内嵌），或文件（生产）。
+/// 文件来源在**每次认证检查时重读**，增删公钥即时生效，无需重启服务；
+/// 读取失败时拒绝该次认证（fail-closed），不影响服务进程。
+#[derive(Debug, Clone)]
+pub enum KeySource {
+    Inline(HashSet<String>),
+    File(PathBuf),
+}
+
+impl KeySource {
+    pub fn contains(&self, fingerprint: &str) -> bool {
+        match self {
+            Self::Inline(keys) => keys.contains(fingerprint),
+            Self::File(path) => match load_authorized_keys(path) {
+                Ok(keys) => keys.contains(fingerprint),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "读取 authorized_keys 失败，拒绝本次认证"
+                    );
+                    false
+                }
+            },
+        }
+    }
 }
 
 #[cfg(test)]

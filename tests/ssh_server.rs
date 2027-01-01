@@ -8,7 +8,7 @@ use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCerti
 use russh::{Channel, ChannelMsg, client};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tsrexec::auth::{AuthMode, key_fingerprint};
+use tsrexec::auth::{AuthMode, KeySource, key_fingerprint};
 use tsrexec::server::{SharedConfig, SshHandler, TcpForwardMode};
 
 struct TestClient;
@@ -43,6 +43,21 @@ async fn start_server(
 async fn start_server_with_forward(
     auth: AuthMode,
     authorized_keys: HashSet<String>,
+    allow_peers: Vec<String>,
+    tcp_forward: TcpForwardMode,
+) -> SocketAddr {
+    start_server_with_source(
+        auth,
+        KeySource::Inline(authorized_keys),
+        allow_peers,
+        tcp_forward,
+    )
+    .await
+}
+
+async fn start_server_with_source(
+    auth: AuthMode,
+    authorized_keys: KeySource,
     allow_peers: Vec<String>,
     tcp_forward: TcpForwardMode,
 ) -> SocketAddr {
@@ -243,6 +258,57 @@ async fn rejects_unknown_public_key() {
     if let Ok(auth) = result {
         assert!(!auth.success());
     }
+}
+
+/// 尝试公钥认证，返回是否成功（连接/认证失败均视为 false）。
+async fn try_auth(addr: SocketAddr, key: &PrivateKey) -> bool {
+    let config = Arc::new(client::Config::default());
+    let Ok(mut handle) = client::connect(config, addr, TestClient).await else {
+        return false;
+    };
+    match handle
+        .authenticate_publickey(
+            "tester",
+            PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+        )
+        .await
+    {
+        Ok(auth) => auth.success(),
+        Err(_) => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authorized_keys_file_hot_reload() {
+    let key_a = client_key();
+    let key_b = client_key();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authorized_keys");
+    let line_a = format!("{}\n", key_a.public_key().to_openssh().unwrap());
+    let line_b = format!("{}\n", key_b.public_key().to_openssh().unwrap());
+    std::fs::write(&path, &line_a).unwrap();
+
+    let addr = start_server_with_source(
+        AuthMode::Key,
+        KeySource::File(path.clone()),
+        vec![],
+        TcpForwardMode::All,
+    )
+    .await;
+
+    // 初始只有 key_a：key_b 被拒
+    assert!(!try_auth(addr, &key_b).await);
+
+    // 追加 key_b → 不重启服务，下一次连接即生效
+    std::fs::write(&path, format!("{line_a}{line_b}")).unwrap();
+    assert!(try_auth(addr, &key_b).await, "追加公钥后应立即认证通过");
+
+    // 移除 key_b → 立即失效
+    std::fs::write(&path, &line_a).unwrap();
+    assert!(!try_auth(addr, &key_b).await, "移除公钥后应立即认证失败");
+
+    // key_a 全程可用
+    assert!(try_auth(addr, &key_a).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

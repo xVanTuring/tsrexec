@@ -11,7 +11,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use tailscale::{AuthState, Config, Device};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use tsrexec::auth::{AuthMode, load_authorized_keys};
+use tsrexec::auth::{AuthMode, KeySource, load_authorized_keys};
 use tsrexec::server::{SharedConfig, SshHandler, TcpForwardMode};
 
 /// 在 tailnet 上运行 SSH 兼容的远程命令/交互式 shell 服务。
@@ -120,16 +120,17 @@ async fn run(cli: Cli) -> Result<()> {
     let authorized_keys = match auth {
         AuthMode::Key => {
             let path = authorized_keys.unwrap_or_else(default_authorized_keys_path);
+            // 启动时校验一次（坏文件尽早失败）；运行期每次认证重读，增删公钥即时生效
             let keys = load_authorized_keys(&path)?;
-            info!(path = %path.display(), count = keys.len(), "已加载 authorized_keys");
-            keys
+            info!(path = %path.display(), count = keys.len(), "已加载 authorized_keys（热加载）");
+            KeySource::File(path)
         }
         AuthMode::Tailnet => {
             warn!(
                 allow_peers = ?allow_peers,
                 "认证模式为 tailnet：能通过 tailnet ACL/--allow-peer 访问的客户端无需 SSH 公钥即可登录"
             );
-            HashSet::new()
+            KeySource::Inline(HashSet::new())
         }
     };
 

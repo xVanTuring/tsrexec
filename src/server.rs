@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::auth::{AuthMode, key_fingerprint};
+use crate::auth::{AuthMode, KeySource, key_fingerprint};
 use crate::peer::PeerInfo;
 use crate::session::{CommandSpec, PtyConfig, SessionCtl, map_signal, run_session};
 
@@ -54,7 +54,7 @@ fn is_loopback_host(host: &str) -> bool {
 pub struct SharedConfig {
     pub shell: PathBuf,
     pub auth: AuthMode,
-    pub authorized_keys: HashSet<String>,
+    pub authorized_keys: KeySource,
     pub allow_peers: Vec<String>,
     pub tcp_forward: TcpForwardMode,
 }

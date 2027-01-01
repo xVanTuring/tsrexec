@@ -105,7 +105,7 @@ ssh -N -D 1080 -p 22 100.x.y.z      # 动态 SOCKS5 代理（基于 direct-tcpip
 | `--control-url` | `TS_CONTROL_URL` | 官方 | 自建 control server（如 Headscale） |
 | `--port` | `TSREXEC_PORT` | `22` | 绑定在 tailnet IP 上的端口；用户态栈绑定低端口**无需特权** |
 | `--auth` | `TSREXEC_AUTH` | `key` | `key` 或 `tailnet`，见下 |
-| `--authorized-keys` | `TSREXEC_AUTHORIZED_KEYS` | `$HOME/.ssh/authorized_keys` | `auth=key` 时的公钥来源 |
+| `--authorized-keys` | `TSREXEC_AUTHORIZED_KEYS` | `$HOME/.ssh/authorized_keys` | `auth=key` 时的公钥来源（**热加载**：每次认证重读，增删即时生效） |
 | `--allow-peer` | `TSREXEC_ALLOW_PEERS` | 空（全部允许） | 可重复或逗号分隔 |
 | `--shell` | `TSREXEC_SHELL` | `$SHELL` → `/bin/bash` → `/bin/sh` | 交互式 shell 路径 |
 | `--tcp-forward` | `TSREXEC_TCP_FORWARD` | `all` | 本地 TCP 端口转发策略（`ssh -L` / `ssh -D`）：`all`（全部允许）、`loopback`（仅回环地址）、`none`（禁用） |
@@ -128,7 +128,7 @@ Tailscale ACL 决定谁能访问这台节点的 22 端口。这一层由你的 t
 
 ### 第二层：谁能登录 SSH（应用层）
 
-- **`--auth key`（默认）**：标准 SSH 公钥认证。公钥来自 `--authorized-keys`（默认 `$HOME/.ssh/authorized_keys`），支持注释行与 `options` 前缀，按 SHA256 指纹匹配。
+- **`--auth key`（默认）**：标准 SSH 公钥认证。公钥来自 `--authorized-keys`（默认 `$HOME/.ssh/authorized_keys`），支持注释行与 `options` 前缀，按 SHA256 指纹匹配。**热加载**：文件在每次认证时重读，追加/删除公钥下一次连接即生效，无需重启服务；文件读取失败时拒绝该次认证（不影响服务进程）。
 - **`--auth tailnet`**：接受 `none` 认证方法，即**不要求 SSH 公钥**，完全依赖 tailnet ACL 与 `--allow-peer`。这与官方 Tailscale SSH 的授权模型一致——方便，但请把 ACL 收紧，并确认你的 tailnet 账号本身是可信边界。
 
 ### `--allow-peer` 白名单
@@ -195,7 +195,7 @@ TS_AUTH_KEY=tskey-xxx tsrexec \
 cargo test
 ```
 
-覆盖内容（4 项单元测试 + 11 项集成测试，全部通过）：
+覆盖内容（4 项单元测试 + 12 项集成测试，全部通过）：
 
 | 测试 | 验证点 |
 | :--- | :--- |
@@ -206,6 +206,7 @@ cargo test
 | `exec_receives_stdin_and_eof` | stdin 写入 + EOF，`cat` 回显 |
 | `pty_shell_supports_io_resize_and_exit_code` | PTY 读写、`stty size` 初值、`window_change` 后为 `40 120`、`exit 5` |
 | `rejects_unknown_public_key` | 未授权公钥被拒 |
+| `authorized_keys_file_hot_reload` | 公钥文件追加/删除后**不重启**即时生效 |
 | `tailnet_auth_mode_accepts_none` | `none` 认证 + exec |
 | `allow_peers_rejects_unresolvable_local_peer` | 配置 `--allow-peer` 后无法解析身份的来源被拒 |
 | `openssh_client_can_exec_and_get_exit_code` | **系统 OpenSSH 客户端真实握手**并取回 exit code |
