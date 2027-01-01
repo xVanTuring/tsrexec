@@ -145,11 +145,15 @@ tsrexec --allow-peer 'node-a1,node-a2,my-nas.tailnet-name.ts.net'   # 等价写�
 
 典型部署：把 tsrexec 二进制**手动安装进一个已有的长期容器**（distrobox、podman/docker 容器均可），作为常驻服务运行。不需要容器镜像、不需要特权、不需要 TUN。
 
-### 网络前提（重要）
+### 网络环境
 
-**容器应当使用 host 网络**（唯一实测可用的模式）：distrobox 默认就是；独立容器用 `podman run --network=host` / `docker run --network=host`。rootless 默认 bridge/pasta 网络下节点注册、出网正常，但 tailnet 对端的**入站 SSH 连不上**（实测结论，原因见「已知限制」）；Docker 默认 bridge 等 NAT 网络下 UDP 打洞有可能成功，但未经验证，纯 DERP 中继兜底路径存在上游缺口。
+容器网络模式影响连接质量，但**不是硬门槛**：
 
-判断方法：容器内 `ip addr` 能看到宿主机接口（含 `tailscale0`）即 host 网络；只有一个 `eth0` 且地址是 `10.0.2.x`（pasta）或 `10.88.x`（podman bridge）则是 NAT 网络。
+- **host 网络**（distrobox 默认；独立容器 `--network=host`）：可直连，延迟最低，推荐。
+- **NAT 网络**（Docker 默认 bridge、rootless pasta 等）：入站 SSH **经 DERP 中继可用**——已在 rootless pasta 下实测 exec / stdin / PTY / 退出码全部通过，180s 长连接跨过 WireGuard rekey 不断线。延迟取决于中继节点；UDP 打洞成功时会自动升级为直连。
+- **服务重启后的恢复窗口**：tsrexec 重启后，曾连接过的对端设备仍持旧 WireGuard 会话发包，上游实现只丢弃、不主动触发重新握手，入站需等对端会话过期后重新握手（实测 30 秒～5 分钟不等）。**首次连接不受影响**；重启后客户端重试即可。
+
+判断方法：容器内 `ip addr` 能看到宿主机接口（含 `tailscale0`）即 host 网络；只有一个 `eth0` 且地址是 `10.0.2.x`（pasta）/ `172.17.x.x`（Docker bridge）等则是 NAT 网络。
 
 ### 安装
 
@@ -222,7 +226,10 @@ podman run --rm --cap-drop=ALL --security-opt no-new-privileges --read-only \
 - `tailscale ping` 直连（非 DERP 中继）；
 - exec：stdout/stderr 分离、exit code 透传；stdin + EOF 回显；
 - 交互式 PTY：`tty`/`stty size` 正常、窗口调整、PTY 内 `exit N` 的退出码透传；
-- 对端身份解析（真实 netmap 路径）与 `--allow-peer` 拒绝、未授权公钥拒绝。
+- 对端身份解析（真实 netmap 路径）与 `--allow-peer` 拒绝、未授权公钥拒绝；
+- 持久状态目录：进程杀掉重启后免重新授权、tailnet IP 不变；
+- **NAT 网络（rootless pasta）下经 DERP 纯中继**：上述会话功能全部通过，180s 长连接跨过 WireGuard rekey 不断线；
+- 运行层兼容性：glibc（Fedora / Ubuntu 24.04，含无 bash 仅 dash 的场景）与 musl（Alpine + OpenSSH 客户端）均通过。
 
 ## 已知限制
 
@@ -230,8 +237,9 @@ podman run --rm --cap-drop=ALL --security-opt no-new-privileges --read-only \
 - **不做用户切换**：所有会话都是服务进程的 uid，SSH 用户名只出现在日志里；`--auth tailnet` 下这点尤其需要留意。
 - **仅 IPv4 监听**：绑定 `dev.ipv4_addr()`，IPv6 tailnet 地址暂未支持。
 - **PTY 与管道模式互斥**：请求了 PTY 时，子进程的 stderr 会合并进 stdout（PTY 语义如此），不会走 extended data。
-- **容器必须使用 host 网络**：rootless 默认网络（pasta/slirp4netns）下实测入站 SSH 无法建立——节点注册、出网、接收对端经 DERP 中继的 disco ping 都正常，但连接始终建不起来。已确认的上游缺口之一：tailscale-rs（ts_runtime 0.8.1）对经 DERP 中继送达的 disco ping 直接忽略、不回 pong（`disco.rs` 中 `sender.as_udp()` 失败即返回），而 rootless NAT 又让直连 UDP 路径不可用；纯中继拓扑下的完整失败链路尚未完全定位。host 网络是唯一实测可用的容器网络模式。
-- **真实 tailnet 连通性依赖 tailscale-rs 的实现成熟度**：直连场景已端到端验证（见「测试」一节）；跨复杂 NAT 的中继场景受上述上游缺口影响，未经充分验证。
+- **服务重启后的入站恢复窗口**：重启后对端设备仍持旧 WireGuard 会话发包，tailscale-rs（ts_tunnel 0.8.1）对未知会话只告警丢弃（`session not found`）、不主动触发重新握手，需等对端会话过期后重新握手才恢复（实测 30 秒～5 分钟）。首次连接不受影响；长期运行的实例很少重启，影响有限。
+- **经 DERP 中继的 disco ping 被忽略**：ts_runtime 0.8.1 对非 UDP 来源的 ping 不回 pong（`disco.rs` 的 `sender.as_udp()` 检查），因此无法借中继 ping 建立直连路径；但**不影响 DERP 中继承载数据**——纯中继下入站 SSH 已实测可用（见「测试」一节）。
+- **中继延迟**：NAT 网络下打洞不成功时流量经 DERP 中继，交互延迟明显高于直连；对延迟敏感时优先 host 网络。
 
 ## 安全注意事项
 

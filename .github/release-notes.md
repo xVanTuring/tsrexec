@@ -32,6 +32,6 @@ tsrexec --state-dir ./data --hostname my-box --authorized-keys ~/.ssh/authorized
 ## 请注意
 
 - tailscale-rs（纯用户态 Tailscale 实现）仍是实验性项目，未经安全审计，本版本未做生产环境验证。
-- 容器部署建议 host 网络（唯一实测可用的模式）：rootless 默认网络下实测入站连接建立不起来；已确认的上游缺口之一是 tailscale-rs 忽略经 DERP 中继送达的 disco ping（详见 README 的“已知限制”）。
+- NAT 网络（Docker bridge / rootless pasta）下入站 SSH 经 DERP 中继**实测可用**；host 网络可直连、延迟更低。服务重启后有 30 秒～5 分钟的入站恢复窗口（对端旧 WireGuard 会话过期后自动恢复），首次连接不受影响。详见 README 的“已知限制”。
 
 完整文档见仓库 README.md。
