@@ -191,9 +191,7 @@ impl SshHandler {
             "{description}"
         );
 
-        tokio::spawn(run_session(
-            handle, channel, shared, spec, pty, envs, rx,
-        ));
+        tokio::spawn(run_session(handle, channel, shared, spec, pty, envs, rx));
         Ok(())
     }
 }
@@ -425,10 +423,10 @@ impl Handler for SshHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(ctx) = self.channels.remove(&channel) {
-            if let Some(tx) = ctx.ctl {
-                let _ = tx.send(SessionCtl::Close).await;
-            }
+        if let Some(ctx) = self.channels.remove(&channel)
+            && let Some(tx) = ctx.ctl
+        {
+            let _ = tx.send(SessionCtl::Close).await;
         }
         Ok(())
     }

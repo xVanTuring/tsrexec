@@ -145,7 +145,10 @@ async fn run(cli: Cli) -> Result<()> {
 
     wait_for_authorization(&dev).await?;
 
-    let ipv4 = dev.ipv4_addr().await.context("获取 tailnet IPv4 地址失败")?;
+    let ipv4 = dev
+        .ipv4_addr()
+        .await
+        .context("获取 tailnet IPv4 地址失败")?;
     let listen_addr = std::net::SocketAddr::from((ipv4, port));
 
     let methods = match auth {

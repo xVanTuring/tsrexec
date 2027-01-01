@@ -81,15 +81,7 @@ pub async fn run_session(
             .await
         }
         None => {
-            run_pipe_session(
-                handle.clone(),
-                channel,
-                &shared.shell,
-                &spec,
-                &envs,
-                ctl_rx,
-            )
-            .await
+            run_pipe_session(handle.clone(), channel, &shared.shell, &spec, &envs, ctl_rx).await
         }
     };
 
@@ -143,6 +135,25 @@ fn kill_group(pid: u32, sig: i32) {
     }
 }
 
+fn set_nonblocking(fd: &std::fs::File) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 用非弃用的 `AsyncFd::register`（同时注册 READABLE|WRITABLE）包装 PTY master fd。
+fn register_async(file: std::fs::File) -> io::Result<AsyncFd<std::fs::File>> {
+    // SAFETY: 传入的 fd 是本次调用独占的 master dup（`File` 所有权一并交给 AsyncFd），
+    // 在 AsyncFd 生命周期内不会被关闭、替换或与其他 AsyncFd 共用同一个 fd 号。
+    unsafe { AsyncFd::register(file) }.map_err(io::Error::from)
+}
+
 fn set_winsize(fd: &std::fs::File, cols: u16, rows: u16) {
     let ws = libc::winsize {
         ws_row: rows,
@@ -186,7 +197,11 @@ async fn write_fd(fd: &AsyncFd<std::fs::File>, data: &[u8]) -> io::Result<usize>
         let mut guard = fd.writable().await?;
         let result = guard.try_io(|inner| {
             let n = unsafe {
-                libc::write(inner.get_ref().as_raw_fd(), data.as_ptr().cast(), data.len())
+                libc::write(
+                    inner.get_ref().as_raw_fd(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                )
             };
             if n >= 0 {
                 Ok(n as usize)
@@ -228,6 +243,12 @@ async fn run_pty_session(
     let slave = std::fs::File::from(openpty.slave);
     let master = std::fs::File::from(openpty.master);
 
+    // AsyncFd 要求底层 fd 非阻塞：openpty 返回的 master 默认是阻塞 fd，
+    // 否则 readable() 返回就绪后 libc::read 仍会阻塞 tokio worker 线程。
+    // O_NONBLOCK 属于 open file description，try_clone() dup 出的 fd 共享该标志；
+    // slave 是独立的 file description（交给子进程），保持阻塞语义不变。
+    set_nonblocking(&master)?;
+
     let mut cmd = build_command(shell, spec, envs);
     cmd.env("TERM", &pty.term);
     cmd.stdin(Stdio::from(slave.try_clone()?))
@@ -248,10 +269,11 @@ async fn run_pty_session(
     }
 
     let mut child = cmd.spawn()?;
-    let pid = child.id().ok_or_else(|| io::Error::other("子进程没有 PID"))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("子进程没有 PID"))?;
 
-    #[allow(deprecated)]
-    let master_rd = AsyncFd::new(master.try_clone()?)?;
+    let master_rd = register_async(master.try_clone()?)?;
     let resize_fd = master.try_clone()?;
 
     let reader = {
@@ -276,8 +298,7 @@ async fn run_pty_session(
 
     let (write_tx, mut write_rx) = mpsc::channel::<PtyWrite>(256);
     let writer = {
-        #[allow(deprecated)]
-        let master_wr = AsyncFd::new(master)?;
+        let master_wr = register_async(master)?;
         tokio::spawn(async move {
             let mut pending: Vec<u8> = Vec::new();
             let mut offset = 0usize;
@@ -395,10 +416,21 @@ async fn run_pipe_session(
     cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
-    let pid = child.id().ok_or_else(|| io::Error::other("子进程没有 PID"))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| io::Error::other("无法获取子进程 stdin"))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| io::Error::other("无法获取子进程 stdout"))?;
-    let mut stderr = child.stderr.take().ok_or_else(|| io::Error::other("无法获取子进程 stderr"))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("子进程没有 PID"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("无法获取子进程 stdin"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("无法获取子进程 stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("无法获取子进程 stderr"))?;
 
     let out_task = {
         let handle = handle.clone();

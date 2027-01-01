@@ -228,9 +228,9 @@ async fn rejects_unknown_public_key() {
         )
         .await;
 
-    match result {
-        Ok(auth) => assert!(!auth.success()),
-        Err(_) => {}
+    // Err 表示服务端直接断开连接，同样视为拒绝
+    if let Ok(auth) = result {
+        assert!(!auth.success());
     }
 }
 
@@ -257,15 +257,22 @@ async fn allow_peers_rejects_unresolvable_local_peer() {
     let mut handle = client::connect(config, addr, TestClient).await.unwrap();
     let result = handle.authenticate_none("tester").await;
 
-    match result {
-        Ok(auth) => assert!(!auth.success()),
-        Err(_) => {}
+    // Err 表示服务端直接断开连接，同样视为拒绝
+    if let Ok(auth) = result {
+        assert!(!auth.success());
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "PTY master 未设置 O_NONBLOCK，AsyncFd 读会阻塞 worker；见 HANDOFF.md"]
 async fn pty_shell_supports_io_resize_and_exit_code() {
+    // 硬超时兜底：若 PTY master 重新变回阻塞 fd，tokio worker 会被卡死，
+    // 下面的 sleep/wait 将永不返回；超时能让回归直接失败而不是挂住整个测试。
+    tokio::time::timeout(Duration::from_secs(20), pty_shell_case())
+        .await
+        .expect("PTY 会话在 20s 内未完成（疑似 runtime 被阻塞）");
+}
+
+async fn pty_shell_case() {
     let key = client_key();
     let mut authorized = HashSet::new();
     authorized.insert(key_fingerprint(key.public_key()));
@@ -286,7 +293,14 @@ async fn pty_shell_supports_io_resize_and_exit_code() {
         .data_bytes("printf 'pty-%s\\n' ok\n".as_bytes().to_vec())
         .await
         .unwrap();
-    wait_contains(&mut channel, &mut stdout, &mut stderr, &mut status, "pty-ok").await;
+    wait_contains(
+        &mut channel,
+        &mut stdout,
+        &mut stderr,
+        &mut status,
+        "pty-ok",
+    )
+    .await;
 
     channel
         .data_bytes("stty size\n".as_bytes().to_vec())
@@ -300,7 +314,14 @@ async fn pty_shell_supports_io_resize_and_exit_code() {
         .data_bytes("stty size\n".as_bytes().to_vec())
         .await
         .unwrap();
-    wait_contains(&mut channel, &mut stdout, &mut stderr, &mut status, "40 120").await;
+    wait_contains(
+        &mut channel,
+        &mut stdout,
+        &mut stderr,
+        &mut status,
+        "40 120",
+    )
+    .await;
 
     channel
         .data_bytes("exit 5\n".as_bytes().to_vec())

@@ -14,7 +14,8 @@ nix = { version = "0.32", features = ["term", "signal"] }
 rand = "0.10"
 russh = "0.66"
 tailscale = "0.8.1"
-tokio = { version = "1", features = [
+# 1.55 起提供 AsyncFd::register（替代已弃用且有 I/O 安全问题的 AsyncFd::new）
+tokio = { version = "1.55", features = [
     "rt-multi-thread",
     "macros",
     "net",
