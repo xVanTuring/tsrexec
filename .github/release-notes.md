@@ -1,14 +1,23 @@
 ## 一键安装
 
 ```bash
+# 仅安装二进制（默认 ~/.local/bin）
 curl -fsSL https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh | bash
+
+# 安装并交互填写节点名、公钥与守护配置（推荐多机防重名）
+curl -fsSL https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh | bash -s -- --setup
 ```
 
-脚本会自动探测架构、优先选静态产物、校验 sha256，装到 `~/.local/bin`；没有对应产物时回退到 `cargo install`。想先看看内容再执行：
+脚本会自动探测架构、优先选静态产物、校验 sha256，支持 `--mirror`（国内镜像加速）、`--hostname`、`--auth-key`、`--pubkey`、`--supervisor` 等参数；没有对应产物时回退到 `cargo install`。想先看看内容再执行：
 
 ```bash
 curl -fsSL -o install.sh https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh && less install.sh && bash install.sh
 ```
+
+## v0.2.1 更新要点
+
+- **`authorized_keys` 热加载**：每次 SSH 公钥认证时动态重读文件，增删公钥**无需重启服务**（避免触发 WireGuard 重握手恢复窗口）；读取失败时 fail-closed 拒绝当次认证。
+- **安装脚本增强（`install.sh`）**：新增 `--setup`、`--hostname`（支持 `/dev/tty` 交互填写与 DNS 合法性前置校验）、`--state-dir`、`--auth-key`（`0600` 写入 `auth.env`）、`--pubkey`、`--mirror`（跳过直连 GitHub API 超时）、`--supervisor` 托管及下载进度条。
 
 ## 产物说明
 
