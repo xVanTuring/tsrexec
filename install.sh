@@ -185,10 +185,14 @@ resolve_download_url() { # resolve_download_url <raw_url>
   fi
 }
 
-fetch() { # fetch <url> <dest>
-  local url="$1" dest="$2"
+fetch() { # fetch <url> <dest> [progress]
+  local url="$1" dest="$2" progress="${3:-0}"
   if have curl; then
-    curl -fsSL --retry 2 --connect-timeout 10 --location -o "$dest" "$url"
+    if [ "$progress" -eq 1 ] && [ -t 2 ]; then
+      curl -fL --progress-bar --retry 2 --connect-timeout 10 --location -o "$dest" "$url"
+    else
+      curl -fsSL --retry 2 --connect-timeout 10 --location -o "$dest" "$url"
+    fi
   elif have wget; then
     wget -q --timeout=15 -O "$dest" "$url"
   else
@@ -196,14 +200,13 @@ fetch() { # fetch <url> <dest>
   fi
 }
 
-fetch_github() { # fetch_github <github_url> <dest>
-  local raw_url="$1" dest="$2"
+fetch_github() { # fetch_github <github_url> <dest> [progress]
+  local raw_url="$1" dest="$2" progress="${3:-0}"
   local primary
   primary="$(resolve_download_url "$raw_url")"
-  if fetch "$primary" "$dest" 2>/dev/null; then
+  if fetch "$primary" "$dest" "$progress" 2>/dev/null; then
     return 0
   fi
-  # 未指定 --mirror 且直连 GitHub 失败时，自动提示可用 --mirror
   return 1
 }
 
@@ -228,10 +231,16 @@ detect_target() {
 # ---- 解析版本（未指定则取最新 release）------------------------------------
 resolve_version() {
   if [ -n "$VERSION" ]; then return; fi
+  # 若已指定 --mirror，直接通过镜像解析 latest 跳转，避免直连 api.github.com 等待超时
+  if [ -n "$MIRROR" ] && have curl; then
+    local latest_url
+    latest_url="$(resolve_download_url "https://github.com/${REPO}/releases/latest")"
+    VERSION="$(curl -fsSLI --connect-timeout 10 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null | sed -n 's#.*/tag/\([^/?]*\).*#\1#p')"
+    if [ -n "$VERSION" ]; then return; fi
+  fi
   local api="https://api.github.com/repos/${REPO}/releases/latest" tmp
   tmp="$(mktemp)"
   if ! fetch "$api" "$tmp" 2>/dev/null; then
-    # 直连 GitHub API 失败时，尝试经 GitHub latest redirect 解析版本号
     local latest_url
     latest_url="$(resolve_download_url "https://github.com/${REPO}/releases/latest")"
     if have curl; then
@@ -239,7 +248,7 @@ resolve_version() {
     fi
     rm -f "$tmp"
     [ -n "$VERSION" ] && return
-    die "无法访问 GitHub API（$api）；国内网络请传 --version v0.2.0 --mirror https://hk.gh-proxy.com/，或 --from-source 从源码安装"
+    die "无法访问 GitHub API（$api）；国内网络请传 --version v0.2.0 --mirror https://cdn.gh-proxy.com/，或 --from-source 从源码安装"
   fi
   VERSION="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$tmp" | head -1)"
   rm -f "$tmp"
@@ -393,9 +402,13 @@ setup_node() {
   fi
 
   if [ "$setup_sup" -eq 1 ]; then
-    [ -d /etc/supervisor/conf.d ] || die "未找到 /etc/supervisor/conf.d 目录，无法配置 supervisor"
-    local conf="/etc/supervisor/conf.d/tsrexec.conf"
-    $sudo_cmd tee "$conf" >/dev/null <<EOF
+    if [ ! -d /etc/supervisor/conf.d ]; then
+      warn "未检测到 /etc/supervisor/conf.d（本机未安装 supervisor），已跳过 supervisor 配置，run.sh 与密钥已就绪。"
+      warn "如需用 supervisor 托管：apt-get update && apt-get install -y supervisor && service supervisor start，再重跑本命令即可。"
+      setup_sup=0
+    else
+      local conf="/etc/supervisor/conf.d/tsrexec.conf"
+      $sudo_cmd tee "$conf" >/dev/null <<EOF
 [program:tsrexec]
 command=/usr/bin/env bash ${run_sh}
 autostart=true
@@ -403,13 +416,14 @@ autorestart=true
 stdout_logfile=${STATE_DIR}/tsrexec.log
 stderr_logfile=${STATE_DIR}/tsrexec.err.log
 EOF
-    log "已写入 ${conf}"
-    if have supervisorctl; then
-      if $sudo_cmd supervisorctl reread && $sudo_cmd supervisorctl update; then
-        $sudo_cmd supervisorctl restart tsrexec || true
-        log "已通过 supervisor 启动 tsrexec（节点名：${NODE_HOSTNAME}）"
-      else
-        warn "supervisorctl 重载失败，请手动执行：supervisorctl reread && supervisorctl update"
+      log "已写入 ${conf}"
+      if have supervisorctl; then
+        if $sudo_cmd supervisorctl reread && $sudo_cmd supervisorctl update; then
+          $sudo_cmd supervisorctl restart tsrexec || true
+          log "已通过 supervisor 启动 tsrexec（节点名：${NODE_HOSTNAME}）"
+        else
+          warn "supervisorctl 重载失败（可能 supervisord 未启动），请检查：service supervisor start && supervisorctl reread && supervisorctl update"
+        fi
       fi
     fi
   fi
@@ -422,7 +436,8 @@ EOF
   公钥文件：${AUTH_KEYS_PATH}（支持热加载，增删公钥无需重启）
 EOF
   if [ "$setup_sup" -eq 0 ]; then
-    printf '\n手动前台运行：\n  %s\n' "$run_sh"
+    printf '\n直接后台运行：\n  nohup %s >%s/tsrexec.log 2>%s/tsrexec.err.log &\n' "$run_sh" "$STATE_DIR" "$STATE_DIR"
+    printf '或前台调试：\n  %s\n' "$run_sh"
   else
     printf '\n查看状态与日志：\n  supervisorctl status tsrexec\n  tail -n 30 %s/tsrexec.log\n' "$STATE_DIR"
   fi
@@ -478,7 +493,7 @@ main() {
       # shellcheck disable=SC2064
       trap "rm -rf '$work'" EXIT
 
-      if ! fetch_github "${base}/${asset}" "${work}/${asset}"; then
+      if ! fetch_github "${base}/${asset}" "${work}/${asset}" 1; then
         warn "下载 ${asset} 失败（该版本/平台可能没有预编译产物，或直连 GitHub 受限）"
         if [ "${TARGET##*-}" = "musl" ]; then
           local gnu="${TARGET%-musl}-gnu"
