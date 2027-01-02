@@ -163,9 +163,21 @@ tsrexec --allow-peer 'node-a1,node-a2,my-nas.tailnet-name.ts.net'   # 等价写�
 容器内有 curl + bash 即可一键安装（静态 musl 产物与 libc 无关，glibc/musl 容器通用）：
 
 ```bash
+# 仅安装二进制（默认 ~/.local/bin）
 curl -fsSL https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh | bash
-# 默认装到 ~/.local/bin；可选 --version vX.Y.Z / --prefix DIR / --from-source
+
+# 安装 + 交互式填写节点名、公钥与守护配置（多台机器推荐，避免撞名）
+curl -fsSL https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh | bash -s -- --setup
+
+# 非交互一行部署（显式指定节点名、状态目录、supervisor 托管；国内网络可加 --mirror）
+curl -fsSL https://raw.githubusercontent.com/xVanTuring/tsrexec/main/install.sh | bash -s -- \
+  --setup \
+  --hostname gpu-4090-01 \
+  --state-dir /data/tsrexec \
+  --supervisor
 ```
+
+`install.sh` 支持的常用参数：`--setup`（生成 `run.sh` / `auth.env` / 可选 `supervisor` 配置）、`--hostname NAME`（校验合法 DNS 节点名，未传时在 `--setup` 下从 `/dev/tty` 交互提示填写）、`--state-dir DIR`、`--auth-key KEY`（以 `0600` 写入 `auth.env`）、`--pubkey "ssh-..."`、`--allow-peer PATTERN`、`--tag TAG`、`--mirror URL`、`--version vX.Y.Z`、`--prefix DIR`、`--from-source`。
 
 也可以手动下载 release 的 `tsrexec-<版本>-<target>.tar.gz`（对照 `SHA256SUMS.txt` 校验），或 `cargo install --git https://github.com/xVanTuring/tsrexec.git --locked tsrexec`。
 
